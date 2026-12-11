@@ -2520,3 +2520,39 @@ fn test_get_beads_after_returns_parents_before_children() {
         }
     }
 }
+
+#[test]
+fn duplicate_parent_is_rejected_without_collapsing_cohorts() {
+    let genesis = emit_bead();
+    let mut braid = Braid::new(vec![genesis.clone()], PoolNetwork::Cpunet);
+    let genesis_hash = compute_block_hash(&genesis.block_header, PoolNetwork::Cpunet);
+
+    let mut child = emit_bead();
+    child.committed_metadata.parents.push(genesis_hash);
+    assert!(matches!(
+        braid.extend(&child),
+        AddBeadStatus::BeadAdded { .. }
+    ));
+    let cohorts_before = braid.cohorts.len();
+    let beads_before = braid.beads.len();
+    assert!(cohorts_before > 1);
+
+    let mut repeated = emit_bead();
+    repeated.committed_metadata.parents.push(genesis_hash);
+    repeated.committed_metadata.parents.push(genesis_hash);
+    assert!(matches!(
+        braid.extend(&repeated),
+        AddBeadStatus::InvalidBead
+    ));
+
+    assert_eq!(braid.cohorts.len(), cohorts_before);
+    assert_eq!(braid.beads.len(), beads_before);
+    assert!(braid.orphan_beads.is_empty());
+    assert!(!braid.beads.iter().any(|bead| compute_block_hash(
+        &bead.block_header,
+        PoolNetwork::Cpunet
+    ) == compute_block_hash(
+        &repeated.block_header,
+        PoolNetwork::Cpunet
+    )));
+}

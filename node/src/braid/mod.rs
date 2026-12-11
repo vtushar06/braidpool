@@ -106,6 +106,15 @@ impl Braid {
         if bead.committed_metadata.parents.is_empty() {
             return AddBeadStatus::InvalidBead;
         }
+        // Parents are matched by set size. A repeated parent never fills that
+        // set, so extend would drop every cohort and rebuild them as one.
+        // Reject the bead before the braid is changed.
+        let mut seen_parents = HashSet::new();
+        for parent in &bead.committed_metadata.parents {
+            if !seen_parents.insert(parent) {
+                return AddBeadStatus::InvalidBead;
+            }
+        }
         // Don't have all parents
         for parent_hash in &bead.committed_metadata.parents {
             let parent_exists = self.bead_index_mapping.contains_key(parent_hash);
