@@ -197,7 +197,10 @@ impl DBHandler {
             all_bead_data.push(json!({
                 "id": bead_id as i64,
                 "hash": hex::encode(block_hash_bytes),
-                "nVersion": bead.block_header.version.to_consensus(),
+                // Store the consensus bit pattern. to_consensus() is a signed
+                // i32, and a version with the high bit set would fail the
+                // nVersion >= 0 check and roll back this bead and its children.
+                "nVersion": stored_block_version(bead.block_header.version),
                 "hashPrevBlock": hex::encode(bead.block_header.prev_blockhash.to_byte_array()),
                 "hashMerkleRoot": hex::encode(bead.block_header.merkle_root.to_byte_array()),
                 "nTime": bead.block_header.time,
@@ -572,10 +575,27 @@ pub async fn fetch_beads_in_batch(
     Ok(all_beads)
 }
 
+/// `Version::to_consensus` is a signed `i32`. SQLite stores `nVersion` as an
+/// unsigned 32-bit header field, so the high bit has to be kept as a bit
+/// pattern rather than a negative integer.
+fn stored_block_version(version: BlockVersion) -> u32 {
+    u32::from_ne_bytes(version.to_consensus().to_ne_bytes())
+}
+
+fn block_version_from_stored(raw: i64) -> Result<BlockVersion, DBErrors> {
+    let bits = u32::try_from(raw).map_err(|_| DBErrors::TupleAttributeParsingError {
+        error: format!("nVersion {raw} is outside the unsigned 32-bit range"),
+        attribute: "nVersion".to_string(),
+    })?;
+    Ok(BlockVersion::from_consensus(i32::from_ne_bytes(
+        bits.to_ne_bytes(),
+    )))
+}
+
 /// Reconstructs a [`Bead`] from a single `Bead` table row.
 fn build_bead_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Bead, DBErrors> {
     let mut bead = Bead::default();
-    bead.block_header.version = BlockVersion::from_consensus(row.get::<i32, _>("nVersion"));
+    bead.block_header.version = block_version_from_stored(row.get::<i64, _>("nVersion"))?;
     bead.block_header.bits = CompactTarget::from_consensus(row.get::<u32, _>("nBits"));
     bead.block_header.time = row.get::<u32, _>("nTime");
     bead.block_header.nonce = row.get::<u32, _>("nNonce");
@@ -670,7 +690,7 @@ pub async fn fetch_bead_by_bead_hash(
         .bind(bead_hash.to_byte_array().to_vec())
         .map(|row: sqlx::sqlite::SqliteRow| {
             let id = row.get::<i32, _>("id");
-            let version = BlockVersion::from_consensus(row.get::<i32, _>("nVersion"));
+            let version = block_version_from_stored(row.get::<i64, _>("nVersion"))?;
             let prev_block_hash = match row.get::<Vec<u8>, _>("hashPrevBlock").try_into() {
                 Ok(arr) => BlockHash::from_byte_array(arr),
                 Err(_) => {
@@ -986,5 +1006,63 @@ pub mod test {
                 bead_hash
             );
         }
+    }
+
+    #[tokio::test]
+    async fn high_bit_block_version_round_trips_and_child_is_stored() {
+        let (handler, _db_tx) = DBHandler::new_in_memory(PoolNetwork::Cpunet).await.unwrap();
+        let test_pool = handler.db_connection_pool.clone();
+        let network = PoolNetwork::Cpunet;
+        let high_bit_version =
+            BlockVersion::from_consensus(i32::from_ne_bytes(0xE000_0000u32.to_ne_bytes()));
+
+        let mut parent = emit_bead();
+        parent.block_header.version = high_bit_version;
+        let mut child = emit_bead();
+        child.block_header.version = high_bit_version;
+        child.block_header.nonce = parent.block_header.nonce.wrapping_add(1);
+
+        let mut braid = braid::Braid::new(vec![parent.clone()], network);
+        let parent_hash = compute_block_hash(&parent.block_header, network);
+        child.committed_metadata.parents.push(parent_hash);
+        assert!(
+            matches!(braid.extend(&child), braid::AddBeadStatus::BeadAdded { .. }),
+            "a child of a high-bit version bead should still extend the braid"
+        );
+
+        let bead_insert_data = BeadInsertData::resolve_many(&braid, braid.beads.iter())
+            .expect("both beads should resolve");
+        handler
+            .insert_beads_batch(bead_insert_data, Vec::new())
+            .await
+            .expect("high-bit nVersion should pass the schema check");
+
+        let stored_versions: Vec<i64> = sqlx::query_scalar("SELECT nVersion FROM Bead ORDER BY id")
+            .fetch_all(&test_pool)
+            .await
+            .unwrap();
+        assert_eq!(stored_versions, vec![0xE000_0000i64, 0xE000_0000i64]);
+
+        let loaded = fetch_beads_in_batch(&test_pool, FETCH_BEAD_BATCH_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        for bead in &loaded {
+            assert_eq!(bead.block_header.version, high_bit_version);
+        }
+
+        let fetched_parent = fetch_bead_by_bead_hash(&test_pool, parent_hash)
+            .await
+            .unwrap()
+            .expect("parent should be readable by hash");
+        assert_eq!(fetched_parent.block_header.version, high_bit_version);
+
+        let child_hash = compute_block_hash(&child.block_header, network);
+        let fetched_child = fetch_bead_by_bead_hash(&test_pool, child_hash)
+            .await
+            .unwrap()
+            .expect("child should be readable by hash");
+        assert_eq!(fetched_child.block_header.version, high_bit_version);
+        assert_eq!(fetched_child.committed_metadata.parents, vec![parent_hash]);
     }
 }
